@@ -2,7 +2,7 @@
 
 # geodezyx
 
-**Version: 5.2.3-beta0**  
+**Version: 5.2.3**  
 **Date: 2026-12-02**  
 
 **Authors:** 
