@@ -7,7 +7,7 @@ Created on 07/01/2026 11:42:12
 """
 
 import pandas as pd
-import polars as pl
+#import polars as pl
 
 from geodezyx import utils, volc_deform, utils_xtra
 import datetime as dt

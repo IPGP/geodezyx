@@ -11,7 +11,6 @@ import matplotlib.ticker as mticker
 import matplotlib.colors as mcolors
 import matplotlib.cm as mcm
 import contextily as ctx
-import polars as pl
 from pyproj import Transformer
 from geodezyx import conv
 
@@ -226,7 +225,7 @@ def plot_baselines_map(
 
     Parameters
     ----------
-    df_bl : polars.DataFrame or pandas.DataFrame
+    df_bl : pandas.DataFrame
         Baselines DataFrame as returned by :func:`calc_baselines_direct` or
         :func:`calc_baselines_virtual`.  Must contain at least the columns
         ``site1``, ``site2``, and the column named by *col*.
@@ -237,7 +236,7 @@ def plot_baselines_map(
     agg : str or callable
         How to aggregate the per-epoch values of *col* into one scalar per
         baseline.  Supported strings: ``"last"``, ``"mean"``, ``"median"``.
-        Any callable accepting a pandas or Polars Series is also accepted.
+        Any callable ``f(pd.Series) -> float`` is also accepted.
         Default is ``"last"``.
     n_last : int
         When *agg* is ``"last"``, average the last *n_last* non-NaN samples
@@ -287,41 +286,21 @@ def plot_baselines_map(
     """
     # ── 1. Aggregate df_bl per (site1, site2) → scalar ──────────────────────
     scalars = {}
-    if isinstance(df_bl, pl.DataFrame):
-        for (s1, s2), grp in df_bl.group_by(
-            ["site1", "site2"], maintain_order=True
-        ):
-            ser = grp[col].drop_nulls()
-            if ser.dtype.is_float():
-                ser = ser.filter(~ser.is_nan())
-            if len(ser) == 0:
-                scalars[(s1, s2)] = np.nan
-            elif agg == "last":
-                scalars[(s1, s2)] = float(ser.tail(n_last).mean())
-            elif agg == "mean":
-                scalars[(s1, s2)] = float(ser.mean())
-            elif agg == "median":
-                scalars[(s1, s2)] = float(ser.median())
-            elif callable(agg):
-                scalars[(s1, s2)] = float(agg(ser))
-            else:
-                scalars[(s1, s2)] = float(getattr(ser, agg)())
-    else:
-        for (s1, s2), grp in df_bl.groupby(["site1", "site2"]):
-            ser = grp[col].dropna()
-            if len(ser) == 0:
-                scalars[(s1, s2)] = np.nan
-                continue
-            if agg == "last":
-                scalars[(s1, s2)] = float(ser.iloc[-n_last:].mean())
-            elif agg == "mean":
-                scalars[(s1, s2)] = float(ser.mean())
-            elif agg == "median":
-                scalars[(s1, s2)] = float(ser.median())
-            elif callable(agg):
-                scalars[(s1, s2)] = float(agg(ser))
-            else:
-                scalars[(s1, s2)] = float(ser.agg(agg))
+    for (s1, s2), grp in df_bl.groupby(["site1", "site2"]):
+        ser = grp[col].dropna()
+        if len(ser) == 0:
+            scalars[(s1, s2)] = np.nan
+            continue
+        if agg == "last":
+            scalars[(s1, s2)] = float(ser.iloc[-n_last:].mean())
+        elif agg == "mean":
+            scalars[(s1, s2)] = float(ser.mean())
+        elif agg == "median":
+            scalars[(s1, s2)] = float(ser.median())
+        elif callable(agg):
+            scalars[(s1, s2)] = float(agg(ser))
+        else:
+            scalars[(s1, s2)] = float(ser.agg(agg))
 
     # ── 2. Build / reuse basemap figure ─────────────────────────────────────
     if figax_tup is None:
