@@ -1,7 +1,8 @@
-import pandas as pd
+import re
 import matplotlib.pyplot as plt
+import polars as pl
 
-from geodezyx import utils, conv, files_rw, time_series, reffram, stats, utils_xtra
+from geodezyx import utils, conv, files_rw, time_series, stats, utils_xtra
 import numpy as np
 
 #### Import the logger
@@ -28,7 +29,7 @@ def d_calc(coords_delta, mean_win=86400, strain_win=7 * 86400):
 
     Returns
     -------
-    df_bl : pandas.DataFrame
+    df_bl : polars.DataFrame
         DataFrame with the following columns:
 
         * ``d``        : Euclidean baseline distance.
@@ -44,31 +45,37 @@ def d_calc(coords_delta, mean_win=86400, strain_win=7 * 86400):
 
     strain_win = utils.listify(strain_win)
 
+    if isinstance(coords_delta, pl.DataFrame):
+        coords_delta = coords_delta.to_numpy()
+    else:
+        coords_delta = np.asarray(coords_delta)
+
     d = np.linalg.norm(coords_delta, axis=1)
     d_med = np.median(d)
-    d_ser = pd.Series(d)
-
-    d_mean = d_ser.rolling(window=mean_win).mean().values
+    d_mean = pl.Series(d).rolling_mean(window_size=mean_win).to_numpy()
     d_diff = np.diff(d, prepend=d[0])  # or append=d[-1]
 
-    df_bl = pd.DataFrame()
-
-    df_bl["d"] = d
-    df_bl["d0"] = d - d_med
-    df_bl["d_mean"] = d_mean
-    df_bl["d_mean0"] = d_mean - d_med
-    df_bl["d_diff"] = d_diff
+    df_bl = pl.DataFrame(
+        {
+            "d": d,
+            "d0": d - d_med,
+            "d_mean": d_mean,
+            "d_mean0": d_mean - d_med,
+            "d_diff": d_diff,
+        }
+    )
 
     # strain: relative change of d_mean between first and last sample of the strain_win window
-    lbd_strain = lambda x: (x[-1] - x[0]) / x[0]
-    d_mean_ser = pd.Series(d_mean)
-
     for isw, sw in enumerate(strain_win):
-        strain = d_mean_ser.rolling(window=sw).apply(lbd_strain, raw=True).values
+        strain = np.full(len(d_mean), np.nan)
+        if sw <= len(d_mean):
+            first = d_mean[: len(d_mean) - sw + 1]
+            last = d_mean[sw - 1 :]
+            strain[sw - 1 :] = (last - first) / first
         if isw == 0:
-            df_bl["strain"] = strain
+            df_bl = df_bl.with_columns(pl.Series("strain", strain))
         if len(strain_win) > 1:
-            df_bl["strain" + str(sw)] = strain
+            df_bl = df_bl.with_columns(pl.Series("strain" + str(sw), strain))
 
     return df_bl
 
@@ -83,18 +90,32 @@ def d_trend(df_bl, col="d"):
 def _clean_bl_pair(df_bl, thd):
     """Apply common baseline filtering."""
 
-    df_bl_cor = df_bl["d"] - df_bl["d_mean"]
-    df_bl_cor = pd.DataFrame(df_bl_cor)
-    df_bl_cor.columns = ["d"]
-    _, mad_bool = stats.outlier_mad_df(df_bl_cor, ["d"], thd)
-    return df_bl[mad_bool]
+    df_bl_cor = (df_bl["d"] - df_bl["d_mean"]).to_numpy()
+    _, mad_bool = stats.outlier_mad(df_bl_cor, threshold=thd)
+    return df_bl.filter(pl.Series(mad_bool))
+
+
+def _filter_outlier_mad(df, columns, threshold):
+    """Filter Polars rows using the same per-column MAD masks as outlier_mad_df."""
+    masks = [
+        stats.outlier_mad(df[column].to_numpy(), threshold=threshold)[1]
+        for column in columns
+    ]
+    return df.filter(pl.Series(np.logical_and.reduce(masks)))
 
 
 def _resample_bl(df_bl_inp, resample_inp):
-    df_bl_inp.set_index("epoch", inplace=True)
-    df_bl_inp = df_bl_inp.resample(resample_inp).median(numeric_only=True)
-    df_bl_inp.reset_index(inplace=True)
-    return df_bl_inp
+    numeric_aggs = [
+        (pl.col(name).fill_nan(None) if dtype.is_float() else pl.col(name)).median()
+        for name, dtype in df_bl_inp.schema.items()
+        if name != "epoch" and dtype.is_numeric()
+    ]
+    resample_polars = re.sub(r"(?<=\d)(?:min|T)(?=\d|$)", "m", resample_inp)
+    return (
+        df_bl_inp.sort("epoch")
+        .group_by_dynamic("epoch", every=resample_polars)
+        .agg(numeric_aggs)
+    )
 
 
 def _virtual_baseline(
@@ -108,11 +129,11 @@ def _virtual_baseline(
     rov12_sets_use = [set(e) for e in rov12_pairs]
     rov12_sets_done = []
 
-    df_pivs = df_inp[df_inp["base"].isin(pivots)]
+    df_pivs = df_inp.filter(pl.col("base").is_in(pivots))
 
-    for piv, df_piv in df_pivs.groupby("base"):
-        for rov1, df_rov1_ini in df_piv.groupby("rover"):
-            for rov2, df_rov2_ini in df_piv.groupby("rover"):
+    for (piv,), df_piv in df_pivs.group_by("base", maintain_order=True):
+        for (rov1,), df_rov1_ini in df_piv.group_by("rover", maintain_order=True):
+            for (rov2,), df_rov2_ini in df_piv.group_by("rover", maintain_order=True):
                 rov12_set = {rov1, rov2}
                 if rov1 == rov2 or rov12_set in rov12_sets_done:
                     continue
@@ -120,27 +141,45 @@ def _virtual_baseline(
                     continue
 
                 df_rov1_wrk = _resample_bl(
-                    df_rov1_ini.drop_duplicates(keep="first"), resample
+                    df_rov1_ini.unique(maintain_order=True), resample
                 )
                 df_rov2_wrk = _resample_bl(
-                    df_rov2_ini.drop_duplicates(keep="first"), resample
+                    df_rov2_ini.unique(maintain_order=True), resample
                 )
 
-                df_rov1_wrk, _ = stats.outlier_mad_df(df_rov1_wrk, col, threshold_mad)
-                df_rov2_wrk, _ = stats.outlier_mad_df(df_rov2_wrk, col, threshold_mad)
-
-                df_rov1_cmn, df_rov2_cmn = reffram.orb_df_common_epoch_finder(
-                    df_rov1_wrk, df_rov2_wrk, order=["epoch"]
+                df_rov1_wrk = _filter_outlier_mad(
+                    df_rov1_wrk, col, threshold_mad
+                )
+                df_rov2_wrk = _filter_outlier_mad(
+                    df_rov2_wrk, col, threshold_mad
                 )
 
-                coords_delta = df_rov1_cmn[col] - df_rov2_cmn[col]
+                common_epochs = (
+                    df_rov1_wrk.select("epoch")
+                    .join(df_rov2_wrk.select("epoch"), on="epoch", how="inner")
+                    .unique()
+                    .sort("epoch")
+                )
+                df_rov1_cmn = df_rov1_wrk.join(
+                    common_epochs, on="epoch", how="inner"
+                ).sort("epoch")
+                df_rov2_cmn = df_rov2_wrk.join(
+                    common_epochs, on="epoch", how="inner"
+                ).sort("epoch")
+
+                coords_delta = (
+                    df_rov1_cmn.select(col).to_numpy()
+                    - df_rov2_cmn.select(col).to_numpy()
+                )
                 df_bl = d_calc(coords_delta, mean_win=mean_win, strain_win=strain_win)
                 a, b = d_trend(df_bl, col="d_mean0")
 
-                df_bl["epoch"] = df_rov1_cmn.index
-                df_bl["site1"] = rov1
-                df_bl["site2"] = rov2
-                df_bl["pivot"] = piv
+                df_bl = df_bl.with_columns(
+                    pl.Series("epoch", df_rov1_cmn["epoch"]),
+                    pl.lit(rov1).alias("site1"),
+                    pl.lit(rov2).alias("site2"),
+                    pl.lit(piv).alias("pivot"),
+                )
 
                 df_bl = _clean_bl_pair(df_bl, threshold_mad)
                 df_bl_stk.append(df_bl)
@@ -163,28 +202,40 @@ def _direct_baseline(
     col = ["x", "y", "z"]
     df_bl_stk = []
 
-    for (rov, bas), df_roba in df_inp.groupby(["rover", "base"]):
+    for (rov, bas), df_roba in df_inp.group_by(
+        ["rover", "base"], maintain_order=True
+    ):
         if (rov, bas) not in rov12_pairs or bas in bases_excluded:
             continue
 
         df_wrk = _resample_bl(df_roba, resample)
-        df_wrk, _ = stats.outlier_mad_df(df_wrk, col, threshold_mad)
+        df_wrk = _filter_outlier_mad(df_wrk, col, threshold_mad)
 
         if not xyz_dic_inp or bas not in xyz_dic_inp:
             log.warning(
                 f"no reference coords for {bas}, will use the first one as ref."
             )
-            coords_delta = df_wrk[col] - df_wrk[col].iloc[0]
+            reference = df_wrk.select(col).row(0)
+            coords_delta = df_wrk.select(
+                [pl.col(name) - reference[i] for i, name in enumerate(col)]
+            ).to_numpy()
         else:
-            coords_delta = df_wrk[col] - xyz_dic_inp[bas]
+            coords_delta = df_wrk.select(
+                [
+                    pl.col(name) - xyz_dic_inp[bas][i]
+                    for i, name in enumerate(col)
+                ]
+            ).to_numpy()
 
         # Compute baseline metrics
         df_bl = d_calc(coords_delta, mean_win=mean_win, strain_win=strain_win)
         # Add metadata columns
-        df_bl["epoch"] = df_wrk["epoch"].values
-        df_bl["site1"] = rov
-        df_bl["site2"] = bas
-        df_bl["pivot"] = None
+        df_bl = df_bl.with_columns(
+            pl.Series("epoch", df_wrk["epoch"]),
+            pl.lit(rov).alias("site1"),
+            pl.lit(bas).alias("site2"),
+            pl.lit(None, dtype=pl.String).alias("pivot"),
+        )
 
         df_bl = _clean_bl_pair(df_bl, threshold_mad)
         df_bl_stk.append(df_bl)
@@ -203,7 +254,7 @@ def calc_baselines(
     mean_win=86400,
     strain_win=7 * 86400,
     resample="1min",
-) -> pd.DataFrame:
+) -> pl.DataFrame:
     """
     Compute baselines between rovers and reference stations.
 
@@ -212,7 +263,7 @@ def calc_baselines(
 
     Parameters
     ----------
-    df_inp : pandas.DataFrame
+    df_inp : polars.DataFrame
         Input DataFrame containing at least the columns ``base``, ``rover``,
         ``epoch``, ``x``, ``y``, ``z``.
     mode : str, optional
@@ -250,7 +301,7 @@ def calc_baselines(
 
     Returns
     -------
-    df_bls : pandas.DataFrame
+    df_bls : polars.DataFrame
         Concatenated DataFrame of baseline metrics (as returned by
         :func:`d_calc`) with additional columns:
 
@@ -288,7 +339,7 @@ def calc_baselines(
             resample,
         )
 
-    df_bls = pd.concat(df_bl_stk)
+    df_bls = pl.concat(df_bl_stk, how="vertical_relaxed")
     return df_bls
 
 
@@ -301,7 +352,7 @@ def calc_baselines_virtual(
     mean_win=86400,
     strain_win=7 * 86400,
     resample="1min",
-) -> pd.DataFrame:
+) -> pl.DataFrame:
     """
     Compute virtual baselines between rover pairs via a common pivot station.
 
@@ -314,7 +365,7 @@ def calc_baselines_virtual(
 
     Parameters
     ----------
-    df_inp : pandas.DataFrame
+    df_inp : polars.DataFrame
         Input DataFrame containing at least the columns ``base``, ``rover``,
         ``epoch``, ``x``, ``y``, ``z``.
     rov12_pairs : list of tuple or list of set
@@ -336,7 +387,7 @@ def calc_baselines_virtual(
 
     Returns
     -------
-    df_bls : pandas.DataFrame
+    df_bls : polars.DataFrame
         Concatenated DataFrame of baseline metrics.
     """
     return calc_baselines(
@@ -360,7 +411,7 @@ def calc_baselines_direct(
     mean_win=86400,
     strain_win=7 * 86400,
     resample="1min",
-) -> pd.DataFrame:
+) -> pl.DataFrame:
     """
     Compute direct baselines between rovers and their reference base stations.
 
@@ -372,7 +423,7 @@ def calc_baselines_direct(
 
     Parameters
     ----------
-    df_inp : pandas.DataFrame
+    df_inp : polars.DataFrame
         Input DataFrame containing at least the columns ``rover``, ``base``,
         ``epoch``, ``x``, ``y``, ``z``.
     rov12_pairs : list of tuple
@@ -399,7 +450,7 @@ def calc_baselines_direct(
 
     Returns
     -------
-    df_bls : pandas.DataFrame
+    df_bls : polars.DataFrame
         Concatenated DataFrame of baseline metrics.
     """
     if bases_excluded is None:
@@ -435,7 +486,7 @@ def baselines_plot(
 
     Parameters
     ----------
-    df_bl_inp : pandas.DataFrame
+    df_bl_inp : polars.DataFrame
         DataFrame of baselines as returned by :func:`calc_baselines_direct` or
         :func:`calc_baselines_virtual`. Must contain the columns ``site1``,
         ``site2``, ``epoch`` and the column(s) specified by *col*.
@@ -517,13 +568,15 @@ def baselines_plot(
     fig, ax = figax_tup if figax_tup else plt.subplots()
 
     ii = 0
-    for (sit1, sit2), df_plot in df_bl_inp.groupby(["site1", "site2"]):
+    for (sit1, sit2), df_plot in df_bl_inp.group_by(
+        ["site1", "site2"], maintain_order=True
+    ):
         for icol, (col_name, mk, ls, alph) in enumerate(
             zip(col, marker, linestyle, alpha)
         ):
             ax.plot(
-                df_plot["epoch"].values[::decim],
-                (df_plot[col_name].values[::decim] + ii * plt_shift) * plt_factor,
+                df_plot["epoch"].to_numpy()[::decim],
+                (df_plot[col_name].to_numpy()[::decim] + ii * plt_shift) * plt_factor,
                 label=f"{sit1}-{sit2}" if icol == 0 else None, #f"{sit1}-{sit2} ({col_name})",
                 color="C" + str(ii),
                 marker=mk,
