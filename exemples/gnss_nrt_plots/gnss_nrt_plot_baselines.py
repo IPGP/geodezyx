@@ -141,17 +141,17 @@ df_nopivo_pd = df_all_pd[df_all_pd["pivot"] == False]
 df_nopivo_pd = df_nopivo_pd[df_nopivo_pd["epoch"] > START]
 
 # Polars version
-df_raw_pl = pl.read_parquet(tot_prq_path)
-df_all_pl = df_raw_pl.with_columns(
-    pl.col("base").is_in(pivots).alias("pivot")
-)
-# df_all_pl = df_all_pl.filter(pl.col("epoch").dt.second() == 0)
-df_all_pl = df_all_pl.filter(pl.col("epoch") > START)
-df_nopivo_pl = df_all_pl.filter(~pl.col("pivot"))
+# df_raw_pl = pl.read_parquet(tot_prq_path)
+# df_all_pl = df_raw_pl.with_columns(
+#     pl.col("base").is_in(pivots).alias("pivot")
+# )
+# # df_all_pl = df_all_pl.filter(pl.col("epoch").dt.second() == 0)
+# df_all_pl = df_all_pl.filter(pl.col("epoch") > START)
+# df_nopivo_pl = df_all_pl.filter(~pl.col("pivot"))
 
 
-df_nopivo = df_nopivo_pl
-df_all = df_all_pl
+df_nopivo = df_nopivo_pd
+df_all = df_all_pd
 
 df_direct = volc_deform.calc_baselines(
     df_all,
