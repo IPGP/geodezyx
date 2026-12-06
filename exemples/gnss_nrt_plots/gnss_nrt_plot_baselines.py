@@ -7,6 +7,7 @@ Created on 07/01/2026 11:42:12
 """
 
 import pandas as pd
+import polars as pl
 
 from geodezyx import utils, volc_deform, utils_xtra
 import datetime as dt
@@ -68,24 +69,6 @@ else:
 
 mpl.rc_file(mpl_cfg)
 
-# read the merged parquet file
-df_raw = pd.read_parquet(tot_prq_path, engine="auto")
-df_all = df_raw
-
-pivots = ["B593", "GITG"]
-df_all["pivot"] = False
-df_all.loc[df_all["base"].isin(pivots), "pivot"] = True
-
-START = dt.datetime.now() - dt.timedelta(days=45)
-START = dt.datetime(2026, 3, 8)
-
-
-### decimation at minute
-# df_all = df_all[df_all["epoch"].dt.second == 0]
-df_all = df_all[(pd.Timestamp(START) < df_all["epoch"])]
-
-df_nopivo = df_all[df_all["pivot"] == False]
-pivot = "GITG"
 
 # rovbas_pairs = [('BOMG', 'GITG'),
 # ('BORG', 'GITG'),
@@ -135,11 +118,40 @@ rovbas_pairs = [
     # ('DSRG', 'BOMG'),
 ]
 
-df_input = df_nopivo
-
 mean_win = 60 * 2 # en minutes
 thd_ = 3.0
 strain_win = 6 * 24
+
+pivots = ["B593", "GITG"]
+#pivot = "GITG"
+
+START = dt.datetime.now() - dt.timedelta(days=45)
+START = dt.datetime(2026, 3, 8)
+
+# Pandas version
+df_raw = pd.read_parquet(tot_prq_path, engine="auto")
+df_all_pd = df_raw
+df_all_pd["pivot"] = False
+df_all_pd.loc[df_all_pd["base"].isin(pivots), "pivot"] = True
+
+### decimation at minute
+# df_all = df_all[df_all["epoch"].dt.second == 0]
+df_all_pd = df_all_pd[pd.Timestamp(START) < df_all_pd["epoch"]]
+df_nopivo_pd = df_all_pd[df_all_pd["pivot"] == False]
+df_nopivo_pd = df_nopivo_pd[df_nopivo_pd["epoch"] > START]
+
+# Polars version
+df_raw_pl = pl.read_parquet(tot_prq_path)
+df_all_pl = df_raw_pl.with_columns(
+    pl.col("base").is_in(pivots).alias("pivot")
+)
+# df_all_pl = df_all_pl.filter(pl.col("epoch").dt.second() == 0)
+df_all_pl = df_all_pl.filter(pl.col("epoch") > START)
+df_nopivo_pl = df_all_pl.filter(~pl.col("pivot"))
+
+
+df_nopivo = df_nopivo_pl
+df_all = df_all_pl
 
 df_direct = volc_deform.calc_baselines(
     df_all,
@@ -162,7 +174,7 @@ df_virtu = volc_deform.calc_baselines(
     strain_win=strain_win,
 )
 
-del df_all
+# del df_all_pl
 
 d_col = "d_diff"
 d_col = "d_mean0"

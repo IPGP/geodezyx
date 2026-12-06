@@ -147,12 +147,8 @@ def _virtual_baseline(
                     df_rov2_ini.unique(maintain_order=True), resample
                 )
 
-                df_rov1_wrk = _filter_outlier_mad(
-                    df_rov1_wrk, col, threshold_mad
-                )
-                df_rov2_wrk = _filter_outlier_mad(
-                    df_rov2_wrk, col, threshold_mad
-                )
+                df_rov1_wrk = _filter_outlier_mad(df_rov1_wrk, col, threshold_mad)
+                df_rov2_wrk = _filter_outlier_mad(df_rov2_wrk, col, threshold_mad)
 
                 common_epochs = (
                     df_rov1_wrk.select("epoch")
@@ -202,9 +198,7 @@ def _direct_baseline(
     col = ["x", "y", "z"]
     df_bl_stk = []
 
-    for (rov, bas), df_roba in df_inp.group_by(
-        ["rover", "base"], maintain_order=True
-    ):
+    for (rov, bas), df_roba in df_inp.group_by(["rover", "base"], maintain_order=True):
         if (rov, bas) not in rov12_pairs or bas in bases_excluded:
             continue
 
@@ -221,10 +215,7 @@ def _direct_baseline(
             ).to_numpy()
         else:
             coords_delta = df_wrk.select(
-                [
-                    pl.col(name) - xyz_dic_inp[bas][i]
-                    for i, name in enumerate(col)
-                ]
+                [pl.col(name) - xyz_dic_inp[bas][i] for i, name in enumerate(col)]
             ).to_numpy()
 
         # Compute baseline metrics
@@ -577,7 +568,9 @@ def baselines_plot(
             ax.plot(
                 df_plot["epoch"].to_numpy()[::decim],
                 (df_plot[col_name].to_numpy()[::decim] + ii * plt_shift) * plt_factor,
-                label=f"{sit1}-{sit2}" if icol == 0 else None, #f"{sit1}-{sit2} ({col_name})",
+                label=(
+                    f"{sit1}-{sit2}" if icol == 0 else None
+                ),  # f"{sit1}-{sit2} ({col_name})",
                 color="C" + str(ii),
                 marker=mk,
                 linestyle=ls,

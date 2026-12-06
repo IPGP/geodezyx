@@ -16,6 +16,7 @@ numpy
 pyyaml
 pathvalidate
 pandas
+polars
 # requests # USELESS
 # seawater # full mode
 scipy
